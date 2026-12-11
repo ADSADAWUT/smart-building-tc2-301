@@ -281,11 +281,6 @@ function UnityRoomView({ currentUser, dbMode: initialDbMode, onLogout }) {
         </div>
       </header>
 
-      {/* Role Banner */}
-      <div className={`overlay-role-text ${isAdmin ? 'admin' : 'user'}`}>
-        {isAdmin ? 'admin id' : 'user id'}
-      </div>
-
       {/* Sidebar Toggle */}
       <button
         className="sidebar-toggle"
@@ -321,9 +316,6 @@ function UnityRoomView({ currentUser, dbMode: initialDbMode, onLogout }) {
             <div key={unit.id} className={`control-item ac-unit-row ${unit.is_on ? 'ac-active' : ''}`}>
               <div className="ac-unit-info">
                 <span className="ac-unit-title">❄️ {unit.name}</span>
-                <span className={`ac-aura-tag ${unit.is_on ? 'on' : 'off'}`}>
-                  {unit.is_on ? '✨ Aura ON' : 'OFF'}
-                </span>
               </div>
               <label className="toggle-switch">
                 <input
@@ -346,7 +338,7 @@ function UnityRoomView({ currentUser, dbMode: initialDbMode, onLogout }) {
                 หลอดไฟทั้งหมด ({activeLightCount}/6 โซน)
               </div>
               <div style={{ fontSize: '0.73rem', color: '#fde047' }}>
-                เปิด = บล็อกไฟเรืองแสง + ออร่าส่องลงมา
+                เปิด = ไฟออก
               </div>
             </div>
             <label className="toggle-switch">
@@ -364,9 +356,6 @@ function UnityRoomView({ currentUser, dbMode: initialDbMode, onLogout }) {
             <div key={zone.id} className={`control-item light-unit-row ${zone.is_on ? 'light-active' : ''}`}>
               <div className="ac-unit-info">
                 <span className="ac-unit-title">💡 {zone.name}</span>
-                <span className={`light-aura-tag ${zone.is_on ? 'on' : 'off'}`}>
-                  {zone.is_on ? '🌟 Glow & Aura ON' : 'OFF'}
-                </span>
               </div>
               <label className="toggle-switch">
                 <input
@@ -457,7 +446,10 @@ export default function App() {
 
     try {
       const endpoint = mode === 'login' ? '/api/login' : '/api/register';
-      const payload = { id: username, pass: password, role };
+      const payload =
+        mode === 'login'
+          ? { id: username, pass: password }
+          : { id: username, pass: password, role };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -540,17 +532,19 @@ export default function App() {
         {success && <div className="success-msg">{success}</div>}
 
         <form onSubmit={handleSubmit}>
-          <div className="form-group">
-            <label htmlFor="role">ประเภทสิทธิ์ (Role)</label>
-            <select
-              id="role"
-              value={role}
-              onChange={(e) => setRole(e.target.value)}
-            >
-              <option value="admin">admin (ตาราง admins)</option>
-              <option value="user">user (ตาราง users)</option>
-            </select>
-          </div>
+          {mode === 'register' && (
+            <div className="form-group">
+              <label htmlFor="role">ประเภทสิทธิ์ (Role)</label>
+              <select
+                id="role"
+                value={role}
+                onChange={(e) => setRole(e.target.value)}
+              >
+                <option value="admin">admin (ตาราง admins)</option>
+                <option value="user">user (ตาราง users)</option>
+              </select>
+            </div>
+          )}
 
           <div className="form-group">
             <label htmlFor="username">ID</label>
