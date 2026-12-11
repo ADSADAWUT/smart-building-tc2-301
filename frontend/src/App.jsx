@@ -1,11 +1,30 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Unity, useUnityContext } from 'react-unity-webgl';
 
-function UnityRoomView({ currentUser, dbMode, onLogout }) {
+const DEFAULT_AC_UNITS = [
+  { id: 1, name: 'แอร์ตัวที่ 1 (ช่องเสา 2)', is_on: true, temp_c: 25.0 },
+  { id: 2, name: 'แอร์ตัวที่ 2 (ช่องเสา 3)', is_on: true, temp_c: 25.0 },
+  { id: 3, name: 'แอร์ตัวที่ 3 (ช่องเสา 4)', is_on: true, temp_c: 25.0 },
+  { id: 4, name: 'แอร์ตัวที่ 4 (ช่องเสา 5)', is_on: true, temp_c: 25.0 },
+];
+
+const DEFAULT_LIGHT_UNITS = [
+  { id: 1, name: 'หลอดไฟ โซน 1 (หน้ากระดาน)', is_on: true },
+  { id: 2, name: 'หลอดไฟ โซน 2 (ช่วงหน้า)', is_on: true },
+  { id: 3, name: 'หลอดไฟ โซน 3 (กลางหน้า)', is_on: true },
+  { id: 4, name: 'หลอดไฟ โซน 4 (กลางหลัง)', is_on: true },
+  { id: 5, name: 'หลอดไฟ โซน 5 (ช่วงหลัง)', is_on: true },
+  { id: 6, name: 'หลอดไฟ โซน 6 (ท้ายห้อง)', is_on: true },
+];
+
+function UnityRoomView({ currentUser, dbMode: initialDbMode, onLogout }) {
   const isAdmin = currentUser.role === 'admin';
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [acOn, setAcOn] = useState(true);
-  const [lightingOn, setLightingOn] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [acUnits, setAcUnits] = useState(DEFAULT_AC_UNITS);
+  const [lightUnits, setLightUnits] = useState(DEFAULT_LIGHT_UNITS);
+  const [activeDbMode, setActiveDbMode] = useState(initialDbMode || '');
+  const [acBusy, setAcBusy] = useState(false);
+  const [lightBusy, setLightBusy] = useState(false);
   const [ventOn, setVentOn] = useState(false);
 
   const { unityProvider, isLoaded, loadingProgression, sendMessage } = useUnityContext({
@@ -15,14 +34,199 @@ function UnityRoomView({ currentUser, dbMode, onLogout }) {
     codeUrl: '/unity/Build/Cube.wasm',
   });
 
-  function toggleAC(next) {
-    setAcOn(next);
-    if (isLoaded) sendMessage('TC2_301_Room', 'SetAC', next ? 'on' : 'off');
+  const lastSyncedAcMaskRef = useRef('');
+  const lastSyncedLightMaskRef = useRef('');
+
+  function pushAcToUnity(units, force = false) {
+    if (!isLoaded || !Array.isArray(units) || units.length === 0) return;
+    const mask = [1, 2, 3, 4]
+      .map((id) => (units.find((u) => u.id === id)?.is_on ? '1' : '0'))
+      .join(',');
+
+    if (force || mask !== lastSyncedAcMaskRef.current) {
+      sendMessage('TC2_301_Room', 'SyncACMask', mask);
+      lastSyncedAcMaskRef.current = mask;
+    }
   }
 
-  function toggleLighting(next) {
-    setLightingOn(next);
-    if (isLoaded) sendMessage('TC2_301_Room', 'SetLighting', next ? 'on' : 'off');
+  function pushLightsToUnity(units, force = false) {
+    if (!isLoaded || !Array.isArray(units) || units.length === 0) return;
+    const mask = [1, 2, 3, 4, 5, 6]
+      .map((id) => (units.find((u) => u.id === id)?.is_on ? '1' : '0'))
+      .join(',');
+
+    if (force || mask !== lastSyncedLightMaskRef.current) {
+      sendMessage('TC2_301_Room', 'SyncLightMask', mask);
+      lastSyncedLightMaskRef.current = mask;
+    }
+  }
+
+  // ซิงค์สถานะทั้งแอร์ (ac_units) และหลอดไฟ (light_units) จาก PostgreSQL อัตโนมัติทุก 1.5 วินาที
+  useEffect(() => {
+    let active = true;
+
+    async function pollDatabaseDevices() {
+      try {
+        const [acRes, lightRes] = await Promise.all([
+          fetch('/api/ac'),
+          fetch('/api/lights'),
+        ]);
+
+        if (acRes.ok) {
+          const acData = await acRes.json();
+          if (active && Array.isArray(acData.units)) {
+            setAcUnits(acData.units);
+            if (acData.dbMode) setActiveDbMode(acData.dbMode);
+          }
+        }
+
+        if (lightRes.ok) {
+          const lightData = await lightRes.json();
+          if (active && Array.isArray(lightData.units)) {
+            setLightUnits(lightData.units);
+            if (lightData.dbMode) setActiveDbMode(lightData.dbMode);
+          }
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    }
+
+    pollDatabaseDevices();
+    const timer = setInterval(pollDatabaseDevices, 1500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isLoaded) {
+      pushAcToUnity(acUnits, true);
+      pushLightsToUnity(lightUnits, true);
+    }
+  }, [isLoaded]);
+
+  useEffect(() => {
+    if (isLoaded) pushAcToUnity(acUnits, false);
+  }, [acUnits, isLoaded]);
+
+  useEffect(() => {
+    if (isLoaded) pushLightsToUnity(lightUnits, false);
+  }, [lightUnits, isLoaded]);
+
+  // ==================== คำสั่งเปิด-ปิดแอร์ (PostgreSQL + Unity Aura) ====================
+  async function handleToggleSingleAC(unitId, nextState) {
+    const optimistic = acUnits.map((u) => (u.id === unitId ? { ...u, is_on: nextState } : u));
+    setAcUnits(optimistic);
+    if (isLoaded) {
+      sendMessage('TC2_301_Room', 'SetSingleAC', `${unitId}:${nextState ? 'on' : 'off'}`);
+      lastSyncedAcMaskRef.current = [1, 2, 3, 4]
+        .map((id) => (optimistic.find((u) => u.id === id)?.is_on ? '1' : '0'))
+        .join(',');
+    }
+
+    setAcBusy(true);
+    try {
+      const res = await fetch('/api/ac/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: unitId, is_on: nextState }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.units)) {
+          setAcUnits(data.units);
+          pushAcToUnity(data.units, true);
+        }
+      }
+    } finally {
+      setAcBusy(false);
+    }
+  }
+
+  async function handleToggleAllAC(nextState) {
+    const optimistic = acUnits.map((u) => ({ ...u, is_on: nextState }));
+    setAcUnits(optimistic);
+    if (isLoaded) {
+      sendMessage('TC2_301_Room', 'SetAC', nextState ? 'on' : 'off');
+      lastSyncedAcMaskRef.current = nextState ? '1,1,1,1' : '0,0,0,0';
+    }
+
+    setAcBusy(true);
+    try {
+      const res = await fetch('/api/ac/all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_on: nextState }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.units)) {
+          setAcUnits(data.units);
+          pushAcToUnity(data.units, true);
+        }
+      }
+    } finally {
+      setAcBusy(false);
+    }
+  }
+
+  // ==================== คำสั่งเปิด-ปิดหลอดไฟเพดาน (PostgreSQL + Unity Glow & Aura) ====================
+  async function handleToggleSingleLight(zoneId, nextState) {
+    const optimistic = lightUnits.map((u) => (u.id === zoneId ? { ...u, is_on: nextState } : u));
+    setLightUnits(optimistic);
+    if (isLoaded) {
+      sendMessage('TC2_301_Room', 'SetSingleLightZone', `${zoneId}:${nextState ? 'on' : 'off'}`);
+      lastSyncedLightMaskRef.current = [1, 2, 3, 4, 5, 6]
+        .map((id) => (optimistic.find((u) => u.id === id)?.is_on ? '1' : '0'))
+        .join(',');
+    }
+
+    setLightBusy(true);
+    try {
+      const res = await fetch('/api/lights/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: zoneId, is_on: nextState }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.units)) {
+          setLightUnits(data.units);
+          pushLightsToUnity(data.units, true);
+        }
+      }
+    } finally {
+      setLightBusy(false);
+    }
+  }
+
+  async function handleToggleAllLights(nextState) {
+    const optimistic = lightUnits.map((u) => ({ ...u, is_on: nextState }));
+    setLightUnits(optimistic);
+    if (isLoaded) {
+      sendMessage('TC2_301_Room', 'SetLighting', nextState ? 'on' : 'off');
+      lastSyncedLightMaskRef.current = nextState ? '1,1,1,1,1,1' : '0,0,0,0,0,0';
+    }
+
+    setLightBusy(true);
+    try {
+      const res = await fetch('/api/lights/all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_on: nextState }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.units)) {
+          setLightUnits(data.units);
+          pushLightsToUnity(data.units, true);
+        }
+      }
+    } finally {
+      setLightBusy(false);
+    }
   }
 
   function toggleVentilation(next) {
@@ -34,13 +238,18 @@ function UnityRoomView({ currentUser, dbMode, onLogout }) {
     if (isLoaded) sendMessage('TC2_301_Room', 'ResetCamera', '');
   }
 
+  const allAcOn = acUnits.every((u) => u.is_on);
+  const activeAcCount = acUnits.filter((u) => u.is_on).length;
+
+  const allLightsOn = lightUnits.every((u) => u.is_on);
+  const activeLightCount = lightUnits.filter((u) => u.is_on).length;
+
   return (
     <div className="fullscreen-container">
-      {/* Unity Canvas — เต็มจอ อยู่ชั้นล่างสุด */}
       {!isLoaded && (
         <div className="unity-loading-overlay">
           <div className="loading-spinner" />
-          <p>กำลังโหลด Unity WebGL... ({Math.round(loadingProgression * 100)}%)</p>
+          <p>กำลังโหลดห้อง 3D TC2-301... ({Math.round(loadingProgression * 100)}%)</p>
         </div>
       )}
       <Unity
@@ -50,10 +259,7 @@ function UnityRoomView({ currentUser, dbMode, onLogout }) {
         style={{ display: isLoaded ? 'block' : 'none' }}
       />
 
-      {/* Vignette — ขอบสีดำเฟดเข้ามา */}
       <div className="vignette" />
-
-      {/* ===== UI Overlay ทับ Unity ===== */}
 
       {/* Top Bar */}
       <header className="overlay-topbar">
@@ -63,17 +269,19 @@ function UnityRoomView({ currentUser, dbMode, onLogout }) {
           <span className={`badge ${currentUser.role}`}>{currentUser.role}</span>
         </div>
         <div className="topbar-right">
-          <span className="topbar-user">
-            👤 {currentUser.username}
-          </span>
-          {dbMode && <span className="topbar-db">({dbMode})</span>}
+          <span className="topbar-user">👤 ID: {currentUser.username}</span>
+          {activeDbMode && (
+            <span className={`db-pill ${activeDbMode === 'postgresql' ? 'pg' : 'mem'}`}>
+              {activeDbMode === 'postgresql' ? '🟢 PostgreSQL' : '🟡 Memory'}
+            </span>
+          )}
           <button className="logout-btn" onClick={onLogout}>
             ออกจากระบบ
           </button>
         </div>
       </header>
 
-      {/* Role Banner — กลางจอ ตัวใหญ่ */}
+      {/* Role Banner */}
       <div className={`overlay-role-text ${isAdmin ? 'admin' : 'user'}`}>
         {isAdmin ? 'admin id' : 'user id'}
       </div>
@@ -87,61 +295,94 @@ function UnityRoomView({ currentUser, dbMode, onLogout }) {
         {sidebarOpen ? '✕' : '☰'}
       </button>
 
-      {/* Sidebar — แสดงค่าเซนเซอร์ + ปุ่มควบคุมอุปกรณ์ */}
+      {/* Sidebar */}
       <aside className={`overlay-sidebar ${sidebarOpen ? 'open' : ''}`}>
-        <h3>📊 ข้อมูลเซนเซอร์</h3>
-        <div className="sensor-grid">
-          <div className="sensor-item">
-            <span className="sensor-icon">🌡️</span>
-            <span className="sensor-label">อุณหภูมิ</span>
-            <span className="sensor-value">25.5 °C</span>
+        <h3>❄️ ควบคุมแอร์ (Database Sync)</h3>
+        <div className="control-grid">
+          <div className="control-item master-ac">
+            <div>
+              <div style={{ fontWeight: 700, color: '#f8fafc' }}>แอร์ทั้งหมด ({activeAcCount}/4)</div>
+              <div style={{ fontSize: '0.73rem', color: '#38bdf8' }}>
+                เปิด = ออร่าสีฟ้ารอบตัวแอร์
+              </div>
+            </div>
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={allAcOn}
+                disabled={acBusy}
+                onChange={(e) => handleToggleAllAC(e.target.checked)}
+              />
+              <span className="toggle-slider"></span>
+            </label>
           </div>
-          <div className="sensor-item">
-            <span className="sensor-icon">💧</span>
-            <span className="sensor-label">ความชื้น</span>
-            <span className="sensor-value">52 %RH</span>
-          </div>
-          <div className="sensor-item">
-            <span className="sensor-icon">🫁</span>
-            <span className="sensor-label">CO₂</span>
-            <span className="sensor-value">620 ppm</span>
-          </div>
-          <div className="sensor-item">
-            <span className="sensor-icon">🌫️</span>
-            <span className="sensor-label">PM2.5</span>
-            <span className="sensor-value">12 µg/m³</span>
-          </div>
-          <div className="sensor-item">
-            <span className="sensor-icon">👥</span>
-            <span className="sensor-label">จำนวนคน</span>
-            <span className="sensor-value">8 คน</span>
-          </div>
+
+          {acUnits.map((unit) => (
+            <div key={unit.id} className={`control-item ac-unit-row ${unit.is_on ? 'ac-active' : ''}`}>
+              <div className="ac-unit-info">
+                <span className="ac-unit-title">❄️ {unit.name}</span>
+                <span className={`ac-aura-tag ${unit.is_on ? 'on' : 'off'}`}>
+                  {unit.is_on ? '✨ Aura ON' : 'OFF'}
+                </span>
+              </div>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(unit.is_on)}
+                  disabled={acBusy}
+                  onChange={(e) => handleToggleSingleAC(unit.id, e.target.checked)}
+                />
+                <span className="toggle-slider"></span>
+              </label>
+            </div>
+          ))}
         </div>
 
-        <h3>🎛️ ควบคุมอุปกรณ์</h3>
+        <h3>💡 ควบคุมหลอดไฟเพดาน (Database Sync)</h3>
         <div className="control-grid">
-          <div className="control-item">
-            <span>❄️ แอร์ (4 ตัว)</span>
+          <div className="control-item master-light">
+            <div>
+              <div style={{ fontWeight: 700, color: '#f8fafc' }}>
+                หลอดไฟทั้งหมด ({activeLightCount}/6 โซน)
+              </div>
+              <div style={{ fontSize: '0.73rem', color: '#fde047' }}>
+                เปิด = บล็อกไฟเรืองแสง + ออร่าส่องลงมา
+              </div>
+            </div>
             <label className="toggle-switch">
               <input
                 type="checkbox"
-                checked={acOn}
-                onChange={(e) => toggleAC(e.target.checked)}
+                checked={allLightsOn}
+                disabled={lightBusy}
+                onChange={(e) => handleToggleAllLights(e.target.checked)}
               />
               <span className="toggle-slider"></span>
             </label>
           </div>
-          <div className="control-item">
-            <span>💡 แสงสว่าง</span>
-            <label className="toggle-switch">
-              <input
-                type="checkbox"
-                checked={lightingOn}
-                onChange={(e) => toggleLighting(e.target.checked)}
-              />
-              <span className="toggle-slider"></span>
-            </label>
-          </div>
+
+          {lightUnits.map((zone) => (
+            <div key={zone.id} className={`control-item light-unit-row ${zone.is_on ? 'light-active' : ''}`}>
+              <div className="ac-unit-info">
+                <span className="ac-unit-title">💡 {zone.name}</span>
+                <span className={`light-aura-tag ${zone.is_on ? 'on' : 'off'}`}>
+                  {zone.is_on ? '🌟 Glow & Aura ON' : 'OFF'}
+                </span>
+              </div>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(zone.is_on)}
+                  disabled={lightBusy}
+                  onChange={(e) => handleToggleSingleLight(zone.id, e.target.checked)}
+                />
+                <span className="toggle-slider"></span>
+              </label>
+            </div>
+          ))}
+        </div>
+
+        <h3>🎛️ อุปกรณ์อื่น & มุมกล้อง</h3>
+        <div className="control-grid">
           <div className="control-item">
             <span>🌀 พัดลมเติมอากาศ</span>
             <label className="toggle-switch">
@@ -163,9 +404,32 @@ function UnityRoomView({ currentUser, dbMode, onLogout }) {
             🎥 รีเซ็ตมุมกล้องห้อง
           </button>
         </div>
+
+        <h3>📊 ข้อมูลเซนเซอร์</h3>
+        <div className="sensor-grid">
+          <div className="sensor-item">
+            <span className="sensor-icon">🌡️</span>
+            <span className="sensor-label">อุณหภูมิ</span>
+            <span className="sensor-value">25.0 °C</span>
+          </div>
+          <div className="sensor-item">
+            <span className="sensor-icon">💧</span>
+            <span className="sensor-label">ความชื้น</span>
+            <span className="sensor-value">52 %RH</span>
+          </div>
+          <div className="sensor-item">
+            <span className="sensor-icon">🫁</span>
+            <span className="sensor-label">CO₂</span>
+            <span className="sensor-value">620 ppm</span>
+          </div>
+          <div className="sensor-item">
+            <span className="sensor-icon">👥</span>
+            <span className="sensor-label">จำนวนคน</span>
+            <span className="sensor-value">8 คน</span>
+          </div>
+        </div>
       </aside>
 
-      {/* Bottom Info Bar */}
       <footer className="overlay-bottombar">
         <span>กลุ่มที่ 3 — Digital Twin, UI & Secure Integration</span>
         <span>RMUTL • Smart Building TC2-301</span>
@@ -178,7 +442,7 @@ export default function App() {
   const [mode, setMode] = useState('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [role, setRole] = useState('user');
+  const [role, setRole] = useState('admin');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -193,10 +457,7 @@ export default function App() {
 
     try {
       const endpoint = mode === 'login' ? '/api/login' : '/api/register';
-      const payload =
-        mode === 'login'
-          ? { username, password }
-          : { username, password, role };
+      const payload = { id: username, pass: password, role };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -206,18 +467,18 @@ export default function App() {
 
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error || 'เกิดข้อผิดพลาด');
+        setError(data.error || data.message || 'เกิดข้อผิดพลาด');
         return;
       }
 
       if (mode === 'register') {
-        setSuccess(`สมัครสมาชิก "${data.user.username}" (${data.user.role}) สำเร็จ!`);
+        setSuccess(`สมัครสมาชิก ID "${data.user.username}" (${data.user.role}) สำเร็จ!`);
       }
 
       setDbMode(data.dbMode || '');
       setCurrentUser(data.user);
     } catch {
-      setError('ไม่สามารถเชื่อมต่อกับเซิร์ฟเวอร์ได้');
+      setError('ไม่สามารถเชื่อมต่อกับเซิร์ฟเวอร์ Backend (พอร์ต 3001) ได้');
     } finally {
       setLoading(false);
     }
@@ -231,10 +492,11 @@ export default function App() {
     setSuccess('');
   }
 
-  function fillDemo(demoUsername, demoPassword) {
+  function fillDemo(demoId, demoPass, demoRole) {
     setMode('login');
-    setUsername(demoUsername);
-    setPassword(demoPassword);
+    setUsername(demoId);
+    setPassword(demoPass);
+    setRole(demoRole);
     setError('');
     setSuccess('');
   }
@@ -254,7 +516,7 @@ export default function App() {
       <div className="auth-card">
         <div className="auth-header">
           <h1>Smart Building TC2-301</h1>
-          <p>กลุ่มที่ 3 — ระบบยืนยันตัวตน (Login / Register)</p>
+          <p>กลุ่มที่ 3 — ระบบยืนยันตัวตน (PostgreSQL)</p>
         </div>
 
         <div className="tabs">
@@ -279,11 +541,23 @@ export default function App() {
 
         <form onSubmit={handleSubmit}>
           <div className="form-group">
-            <label htmlFor="username">ID / Username</label>
+            <label htmlFor="role">ประเภทสิทธิ์ (Role)</label>
+            <select
+              id="role"
+              value={role}
+              onChange={(e) => setRole(e.target.value)}
+            >
+              <option value="admin">admin (ตาราง admins)</option>
+              <option value="user">user (ตาราง users)</option>
+            </select>
+          </div>
+
+          <div className="form-group">
+            <label htmlFor="username">ID</label>
             <input
               id="username"
               type="text"
-              placeholder="กรอก ID ของคุณ"
+              placeholder="เช่น 1"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               required
@@ -302,20 +576,6 @@ export default function App() {
             />
           </div>
 
-          {mode === 'register' && (
-            <div className="form-group">
-              <label htmlFor="role">ประเภทสิทธิ์ (Role)</label>
-              <select
-                id="role"
-                value={role}
-                onChange={(e) => setRole(e.target.value)}
-              >
-                <option value="user">user</option>
-                <option value="admin">admin</option>
-              </select>
-            </div>
-          )}
-
           <button type="submit" className="submit-btn" disabled={loading}>
             {loading
               ? 'กำลังตรวจสอบ...'
@@ -326,13 +586,13 @@ export default function App() {
         </form>
 
         <div className="demo-box">
-          <div>บัญชีทดสอบเริ่มต้น (Password: 123)</div>
+          <div>บัญชีใน PostgreSQL (backend_G3)</div>
           <div className="demo-actions">
-            <button type="button" className="demo-btn" onClick={() => fillDemo('admin', '123')}>
-              กรอก admin
+            <button type="button" className="demo-btn" onClick={() => fillDemo('1', '1234', 'admin')}>
+              Admin (ID: 1 / 1234)
             </button>
-            <button type="button" className="demo-btn" onClick={() => fillDemo('user', '123')}>
-              กรอก user
+            <button type="button" className="demo-btn" onClick={() => fillDemo('1', 'abcd', 'user')}>
+              User (ID: 1 / abcd)
             </button>
           </div>
         </div>

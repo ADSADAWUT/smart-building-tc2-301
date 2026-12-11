@@ -4,31 +4,32 @@ using UnityEngine.InputSystem;
 #endif
 
 /// <summary>
-/// ควบคุมมุมกล้องดูห้อง 3 มิติ (หมุน Orbit, เลื่อน Pan, ซูม Zoom)
-/// รองรับทั้งเมาส์และคีย์บอร์ด บน Unity 6 (New Input System) และ WebGL
+/// ควบคุมมุมกล้องดูห้อง 3 มิติ TC2-301
+/// คลิกซ้ายลาก = หมุนกล้อง | คลิกขวาลาก / WASD = เลื่อนกล้อง | ลูกกลิ้งเมาส์ = ซูมเร็วทันใจ
 /// </summary>
 public class RoomCameraController : MonoBehaviour
 {
     [Header("Target & Framing")]
-    public Vector3 target = new Vector3(0f, 1.0f, 0f);
-    public float distance = 15.5f;
-    public float yaw = -38f;
-    public float pitch = 32f;
+    public Vector3 target = new Vector3(0f, 1.1f, 0f);
+    public float distance = 22.5f;
+    public float yaw = -90f;
+    public float pitch = 36f;
 
     [Header("Limits")]
-    public float minDistance = 3.5f;
-    public float maxDistance = 26f;
-    public float minPitch = 8f;
+    public float minDistance = 1.8f;
+    public float maxDistance = 36f;
+    public float minPitch = 6f;
     public float maxPitch = 85f;
-    public Vector2 panLimitX = new Vector2(-5f, 5f);
-    public Vector2 panLimitZ = new Vector2(-7f, 7f);
+    public Vector2 panLimitX = new Vector2(-5.5f, 5.5f);
+    public Vector2 panLimitZ = new Vector2(-11.5f, 11.5f);
 
     [Header("Speeds")]
     public float orbitSpeed = 0.25f;
-    public float panSpeed = 0.015f;
-    public float keyPanSpeed = 6f;
-    public float zoomSpeed = 1.4f;
-    public float smoothTime = 12f;
+    public float panSpeed = 0.016f;
+    public float keyPanSpeed = 8.0f;
+    [Tooltip("ความเร็วในการซูมด้วยลูกกลิ้งเมาส์ (ปรับให้ซูมไวทันใจ)")]
+    public float zoomSpeed = 2.8f;
+    public float smoothTime = 14f;
 
     private Vector3 defaultTarget;
     private float defaultDistance;
@@ -90,7 +91,7 @@ public class RoomCameraController : MonoBehaviour
     private void HandleInput()
     {
         Vector2 mouseDelta = Vector2.zero;
-        float scroll = 0f;
+        float scrollNotches = 0f;
         bool orbitHeld = false;
         bool panHeld = false;
         Vector2 keyMove = Vector2.zero;
@@ -102,7 +103,13 @@ public class RoomCameraController : MonoBehaviour
         if (mouse != null)
         {
             mouseDelta = mouse.delta.ReadValue();
-            scroll = mouse.scroll.ReadValue().y * 0.01f;
+            float rawScroll = mouse.scroll.ReadValue().y;
+            if (Mathf.Abs(rawScroll) > 0.0001f)
+            {
+                // รองรับทั้งค่าแบบ 1.0 ต่อแก๊ก (Unity 6) และแบบ 120 ต่อแก๊ก (Browser/OS บางรุ่น)
+                float normalized = Mathf.Abs(rawScroll) > 20f ? (rawScroll / 120f) : rawScroll;
+                scrollNotches = Mathf.Clamp(normalized, -5f, 5f);
+            }
 
             bool shiftHeld = kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed);
             panHeld = mouse.middleButton.isPressed || (mouse.leftButton.isPressed && shiftHeld) || mouse.rightButton.isPressed;
@@ -118,14 +125,13 @@ public class RoomCameraController : MonoBehaviour
         }
 #else
         mouseDelta = new Vector2(Input.GetAxis("Mouse X") * 10f, Input.GetAxis("Mouse Y") * 10f);
-        scroll = Input.GetAxis("Mouse ScrollWheel") * 10f;
+        scrollNotches = Input.GetAxis("Mouse ScrollWheel") * 10f;
         bool shiftHeld = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
         panHeld = Input.GetMouseButton(2) || (Input.GetMouseButton(0) && shiftHeld) || Input.GetMouseButton(1);
         orbitHeld = Input.GetMouseButton(0) && !shiftHeld;
         keyMove = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
 #endif
 
-        // หมุนกล้อง (คลิกซ้ายลาก)
         if (orbitHeld)
         {
             yaw += mouseDelta.x * orbitSpeed;
@@ -133,7 +139,6 @@ public class RoomCameraController : MonoBehaviour
             pitch = Mathf.Clamp(pitch, minPitch, maxPitch);
         }
 
-        // เลื่อนกล้อง (คลิกขวาลาก / เมาส์กลาง / Shift+คลิกซ้าย)
         if (panHeld)
         {
             Vector3 right = Quaternion.Euler(0f, yaw, 0f) * Vector3.right;
@@ -142,7 +147,6 @@ public class RoomCameraController : MonoBehaviour
             target -= (right * mouseDelta.x + forward * mouseDelta.y) * factor;
         }
 
-        // เลื่อนด้วย WASD / ลูกศร
         if (keyMove.sqrMagnitude > 0.01f)
         {
             Vector3 right = Quaternion.Euler(0f, yaw, 0f) * Vector3.right;
@@ -153,10 +157,11 @@ public class RoomCameraController : MonoBehaviour
         target.x = Mathf.Clamp(target.x, panLimitX.x, panLimitX.y);
         target.z = Mathf.Clamp(target.z, panLimitZ.x, panLimitZ.y);
 
-        // ซูมด้วยลูกกลิ้งเมาส์
-        if (Mathf.Abs(scroll) > 0.001f)
+        // ซูมด้วย Scroll เมาส์แบบเร็วและแปรผันตามระยะห่างอย่างเป็นธรรมชาติ
+        if (Mathf.Abs(scrollNotches) > 0.001f)
         {
-            distance -= scroll * zoomSpeed;
+            float distanceFactor = Mathf.Max(0.75f, distance * 0.10f);
+            distance -= scrollNotches * zoomSpeed * distanceFactor;
             distance = Mathf.Clamp(distance, minDistance, maxDistance);
         }
     }

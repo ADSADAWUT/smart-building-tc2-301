@@ -406,3 +406,74 @@ body {
   color: #64748b;
   pointer-events: none;
 }
+
+/* Database sync badge & AC Aura controls */
+.db-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+.db-pill.pg {
+  background: rgba(34, 197, 94, 0.16);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  color: #86efac;
+}
+.db-pill.mem {
+  background: rgba(234, 179, 8, 0.16);
+  border: 1px solid rgba(234, 179, 8, 0.4);
+  color: #fde047;
+}
+
+.control-item.master-ac {
+  background: rgba(14, 116, 144, 0.28);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.control-item.ac-unit-row.ac-active {
+  border-color: rgba(34, 211, 238, 0.45);
+  box-shadow: inset 0 0 14px rgba(34, 211, 238, 0.12);
+}
+
+.ac-unit-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ac-unit-title {
+  font-size: 0.84rem;
+  color: #e2e8f0;
+}
+
+.ac-aura-tag {
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+.ac-aura-tag.on {
+  color: #22d3ee;
+}
+.ac-aura-tag.off {
+  color: #64748b;
+}
+
+.control-item.master-light {
+  background: rgba(161, 98, 7, 0.25);
+  border-color: rgba(250, 204, 21, 0.4);
+}
+
+.control-item.light-unit-row.light-active {
+  border-color: rgba(253, 224, 71, 0.45);
+  box-shadow: inset 0 0 14px rgba(253, 224, 71, 0.12);
+}
+
+.light-aura-tag {
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+.light-aura-tag.on {
+  color: #fde047;
+}
+.light-aura-tag.off {
+  color: #64748b;
+}
