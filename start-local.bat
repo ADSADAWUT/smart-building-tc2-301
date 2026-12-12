@@ -8,10 +8,10 @@ echo ==================================================
 echo.
 
 echo [1/2] Starting Backend (http://localhost:3001)...
-start "TC2-301 Backend (Port 3001)" cmd /k "cd /d "%~dp0backend" && node server.js"
+start "TC2-301 Backend (Port 3001)" /D "%~dp0backend" cmd /k node server.js
 
 echo [2/2] Starting Frontend (http://localhost:5173)...
-start "TC2-301 Frontend (Port 5173)" cmd /k "cd /d "%~dp0frontend" && npm.cmd run dev"
+start "TC2-301 Frontend (Port 5173)" /D "%~dp0frontend" cmd /k npm.cmd run dev
 
 timeout /t 3 /nobreak >nul
 start http://localhost:5173

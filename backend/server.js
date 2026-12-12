@@ -1,5 +1,9 @@
 require('dotenv').config();
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
 const express = require('express');
+const compression = require('compression');
 const cors = require('cors');
 const { Pool } = require('pg');
 
@@ -7,6 +11,15 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 const USE_MEMORY_FALLBACK = process.env.USE_MEMORY_FALLBACK !== 'false';
 
+// บีบอัดไฟล์ขนาดใหญ่ (รวมถึง Unity .wasm / .data) ให้โหลดผ่านอินเทอร์เน็ตเร็วขึ้น 3-4 เท่า
+app.use(
+  compression({
+    filter: (req, res) => {
+      if (req.url.endsWith('.wasm') || req.url.endsWith('.data')) return true;
+      return compression.filter(req, res);
+    },
+  })
+);
 app.use(cors());
 app.use(express.json());
 
@@ -355,8 +368,57 @@ app.post('/api/lights/all', async (req, res) => {
   }
 });
 
+// ==================== Serve Static Web + Unity WebGL (All-in-One HTTP Server) ====================
+
+const frontendDistPath = path.join(__dirname, '../frontend/dist');
+const frontendPublicPath = path.join(__dirname, '../frontend/public');
+
+const setUnityHeaders = (res, filePath) => {
+  if (filePath.endsWith('.wasm')) {
+    res.setHeader('Content-Type', 'application/wasm');
+  } else if (filePath.endsWith('.data')) {
+    res.setHeader('Content-Type', 'application/octet-stream');
+  }
+};
+
+if (fs.existsSync(frontendPublicPath)) {
+  app.use(express.static(frontendPublicPath, { setHeaders: setUnityHeaders }));
+}
+
+if (fs.existsSync(frontendDistPath)) {
+  app.use(express.static(frontendDistPath, { setHeaders: setUnityHeaders }));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) return next();
+    res.sendFile(path.join(frontendDistPath, 'index.html'));
+  });
+}
+
+function getLocalIPv4Addresses() {
+  const nets = os.networkInterfaces();
+  const ips = [];
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net.family === 'IPv4' && !net.internal) {
+        ips.push({ name, address: net.address });
+      }
+    }
+  }
+  return ips;
+}
+
 initDatabase().then(() => {
-  app.listen(PORT, () => {
-    console.log(`Server running on http://localhost:${PORT} (DB: ${dbMode})`);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log('\n======================================================');
+    console.log(`  Smart Building TC2-301 HTTP Server (DB: ${dbMode})`);
+    console.log('======================================================');
+    console.log(`  Local (เครื่องนี้):   http://localhost:${PORT}`);
+    const ips = getLocalIPv4Addresses();
+    if (ips.length > 0) {
+      console.log('  Network (ส่งให้เครื่องอื่นเข้าใช้งาน):');
+      for (const ip of ips) {
+        console.log(`    -> http://${ip.address}:${PORT}   (${ip.name})`);
+      }
+    }
+    console.log('======================================================\n');
   });
 });

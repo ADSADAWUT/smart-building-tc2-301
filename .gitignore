@@ -18,3 +18,7 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Local binaries & Unity backups
+tools/
+unity/backups/
