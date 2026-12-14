@@ -64,6 +64,7 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
 
   const lastSyncedAcMaskRef = useRef('');
   const lastSyncedLightMaskRef = useRef('');
+  const lastSyncedSimRef = useRef('');
 
   function pushAcToUnity(units, force = false) {
     if (!isLoaded || !Array.isArray(units) || units.length === 0) return;
@@ -86,6 +87,21 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
     if (force || mask !== lastSyncedLightMaskRef.current) {
       sendMessage('TC2_301_Room', 'SyncLightMask', mask);
       lastSyncedLightMaskRef.current = mask;
+    }
+  }
+
+  function pushSimulationToUnity(sensors, force = false) {
+    if (!isLoaded || !sensors) return;
+    const payload = JSON.stringify({
+      people: sensors.people_count,
+      temp: sensors.temp_c,
+      co2: sensors.co2_ppm,
+      humidity: sensors.humidity_rh,
+    });
+
+    if (force || payload !== lastSyncedSimRef.current) {
+      sendMessage('TC2_301_Room', 'SetSimulationData', payload);
+      lastSyncedSimRef.current = payload;
     }
   }
 
@@ -152,6 +168,7 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
     if (isLoaded) {
       pushAcToUnity(acUnits, true);
       pushLightsToUnity(lightUnits, true);
+      pushSimulationToUnity(sensorData, true);
     }
   }, [isLoaded]);
 
@@ -162,6 +179,10 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
   useEffect(() => {
     if (isLoaded) pushLightsToUnity(lightUnits, false);
   }, [lightUnits, isLoaded]);
+
+  useEffect(() => {
+    if (isLoaded) pushSimulationToUnity(sensorData, false);
+  }, [sensorData, isLoaded]);
 
   // ==================== คำสั่งจำลองจำนวนคนในห้อง (POST /api/simulate + GET /api/sensors) ====================
   async function handleRunSimulation(targetPeople, activeFlag = true) {
