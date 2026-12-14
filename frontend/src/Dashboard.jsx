@@ -20,7 +20,7 @@ const DEFAULT_LIGHT_UNITS = [
 ];
 
 export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout }) {
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = currentUser?.role?.toLowerCase() === 'admin';
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 900 : true
   );
@@ -30,6 +30,8 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
   const [acBusy, setAcBusy] = useState(false);
   const [lightBusy, setLightBusy] = useState(false);
   const [ventOn, setVentOn] = useState(false);
+  const [simPeople, setSimPeople] = useState(8);
+  const [simActive, setSimActive] = useState(false);
 
   const { unityProvider, isLoaded, loadingProgression, sendMessage } = useUnityContext({
     loaderUrl: '/unity/Build/Cube.loader.js',
@@ -429,6 +431,59 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
             🎥 รีเซ็ตมุมกล้องห้อง
           </button>
         </div>
+
+        {isAdmin && (
+          <div className="simulate-section">
+            <h3>🧪 Simulate จำลองคนในห้อง (Admin)</h3>
+            <div className="control-grid">
+              <div className="control-item simulate-box">
+                <div className="simulate-header">
+                  <span>👥 จำนวนคนในห้อง</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="999"
+                    value={simPeople}
+                    onChange={(e) => {
+                      const val = Math.max(0, Math.min(999, Number(e.target.value) || 0));
+                      setSimPeople(val);
+                    }}
+                    className="simulate-number-input"
+                  />
+                </div>
+
+                <input
+                  type="range"
+                  min="0"
+                  max="999"
+                  value={simPeople}
+                  onChange={(e) => setSimPeople(Number(e.target.value))}
+                  className="simulate-slider"
+                />
+
+                <div className="simulate-actions">
+                  <button
+                    type="button"
+                    className={`sim-btn run ${simActive ? 'active' : ''}`}
+                    onClick={() => setSimActive(true)}
+                  >
+                    ▶ รันจำลอง ({simPeople} คน)
+                  </button>
+                  <button
+                    type="button"
+                    className="sim-btn reset"
+                    onClick={() => {
+                      setSimPeople(0);
+                      setSimActive(false);
+                    }}
+                  >
+                    ↺ รีเซ็ต (0)
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         <h3>📊 ข้อมูลเซนเซอร์</h3>
         <div className="sensor-grid">
