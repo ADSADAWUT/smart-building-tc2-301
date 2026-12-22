@@ -26,17 +26,26 @@ const DEFAULT_SENSORS = {
   people_count: 8,
 };
 
-function calculateFallbackSensors(people) {
+function calculateFallbackSensors(people, minutes = 0) {
   const safePeople = Math.max(0, Math.min(999, Number(people) || 0));
-  const temp_c = Number((24.2 + safePeople * 0.012).toFixed(1));
-  const humidity_rh = Math.min(95, Math.round(48 + safePeople * 0.06));
-  const co2_ppm = Math.round(420 + safePeople * 14);
+  const safeMinutes = Math.max(0, Number(minutes) || 0);
+  const timeFactor = Math.min(1, safeMinutes / 30);
+  const temp_c = Number((24.2 + safePeople * 0.012 + timeFactor * 0.8).toFixed(1));
+  const humidity_rh = Math.min(95, Math.round(48 + safePeople * 0.06 + timeFactor * 4));
+  const co2_ppm = Math.round(420 + safePeople * 14 + timeFactor * safePeople * 4);
   return {
     temp_c,
     humidity_rh,
     co2_ppm,
     people_count: safePeople,
   };
+}
+
+function formatSimTime(totalMinutes) {
+  const safe = Math.max(0, Math.floor(Number(totalMinutes) || 0));
+  const hours = Math.floor(safe / 60);
+  const mins = safe % 60;
+  return `${String(hours).padStart(2, '0')} ชม. ${String(mins).padStart(2, '0')} นาที (1 วิ = 1 นาที)`;
 }
 
 export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout }) {
@@ -52,8 +61,13 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
   const [lightBusy, setLightBusy] = useState(false);
   const [simBusy, setSimBusy] = useState(false);
   const [ventOn, setVentOn] = useState(false);
+  const [ventBusy, setVentBusy] = useState(false);
   const [simPeople, setSimPeople] = useState(8);
   const [simActive, setSimActive] = useState(false);
+  const [simRunning, setSimRunning] = useState(false);
+  const [simMinutes, setSimMinutes] = useState(0);
+  const [controlSource, setControlSource] = useState('');
+  const [externalSyncStatus, setExternalSyncStatus] = useState('');
 
   const { unityProvider, isLoaded, loadingProgression, sendMessage } = useUnityContext({
     loaderUrl: '/unity/Build/Cube.loader.js',
@@ -65,6 +79,7 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
   const lastSyncedAcMaskRef = useRef('');
   const lastSyncedLightMaskRef = useRef('');
   const lastSyncedSimRef = useRef('');
+  const lastSyncedVentRef = useRef(null);
 
   function pushAcToUnity(units, force = false) {
     if (!isLoaded || !Array.isArray(units) || units.length === 0) return;
@@ -90,13 +105,23 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
     }
   }
 
-  function pushSimulationToUnity(sensors, force = false) {
+  function pushVentToUnity(isOn, force = false) {
+    if (!isLoaded) return;
+    const nextBool = Boolean(isOn);
+    if (force || lastSyncedVentRef.current !== nextBool) {
+      sendMessage('TC2_301_Room', 'SetVentilation', nextBool ? 'on' : 'off');
+      lastSyncedVentRef.current = nextBool;
+    }
+  }
+
+  function pushSimulationToUnity(sensors, minutes = simMinutes, force = false) {
     if (!isLoaded || !sensors) return;
     const payload = JSON.stringify({
       people: sensors.people_count,
       temp: sensors.temp_c,
       co2: sensors.co2_ppm,
       humidity: sensors.humidity_rh,
+      minutes: Number(minutes) || 0,
     });
 
     if (force || payload !== lastSyncedSimRef.current) {
@@ -116,9 +141,11 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
     };
   }
 
-  // ซิงค์สถานะแอร์ หลอดไฟ และข้อมูลเซนเซอร์ จาก Backend อัตโนมัติทุก 1.5 วินาที
+  // ซิงค์สถานะแอร์ หลอดไฟ พัดลมเติมอากาศ และข้อมูลเซนเซอร์ จาก Backend อัตโนมัติ
+  // ขณะรัน Simulation (simRunning === true) จะ poll ทุก 1,000 ms (1 วินาที)
   useEffect(() => {
     let active = true;
+    const pollIntervalMs = simRunning ? 1000 : 1500;
 
     async function pollDatabaseDevices() {
       try {
@@ -146,9 +173,39 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
 
         if (sensorRes.ok) {
           const sData = await sensorRes.json();
+          const src = sData?.sensors || sData?.data || sData || {};
           const normalized = normalizeSensorPayload(sData);
+
           if (active && normalized && !Number.isNaN(normalized.co2_ppm)) {
             setSensorData(normalized);
+          }
+
+          if (active && typeof src.vent_on === 'boolean') {
+            setVentOn(src.vent_on);
+            pushVentToUnity(src.vent_on, false);
+          } else if (active && src.vent_on !== undefined) {
+            const ventBool = Boolean(src.vent_on);
+            setVentOn(ventBool);
+            pushVentToUnity(ventBool, false);
+          }
+
+          if (active && typeof src.sim_running === 'boolean') {
+            setSimRunning(src.sim_running);
+            setSimActive(src.sim_running);
+          }
+
+          if (active && src.sim_minutes !== undefined && !Number.isNaN(Number(src.sim_minutes))) {
+            setSimMinutes(Number(src.sim_minutes));
+          } else if (active && src.minutes !== undefined && !Number.isNaN(Number(src.minutes))) {
+            setSimMinutes(Number(src.minutes));
+          }
+
+          if (active && src.control_source !== undefined) {
+            setControlSource(String(src.control_source || ''));
+          }
+
+          if (active && src.external_sync_status !== undefined) {
+            setExternalSyncStatus(String(src.external_sync_status || ''));
           }
         }
       } catch {
@@ -157,18 +214,37 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
     }
 
     pollDatabaseDevices();
-    const timer = setInterval(pollDatabaseDevices, 1500);
+    const timer = setInterval(pollDatabaseDevices, pollIntervalMs);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [simRunning, isLoaded]);
+
+  // Fallback นับเวลาจำลองและคำนวณค่าเซนเซอร์ฝั่ง Frontend กรณีกดรันเวลาตอนยังไม่ต่อ Backend
+  useEffect(() => {
+    if (!simRunning) return undefined;
+
+    const tick = setInterval(() => {
+      setSimMinutes((prev) => {
+        const nextMin = prev + 1;
+        setSensorData((curr) => {
+          const fallback = calculateFallbackSensors(simPeople, nextMin);
+          return curr.people_count === simPeople ? fallback : curr;
+        });
+        return nextMin;
+      });
+    }, 1000);
+
+    return () => clearInterval(tick);
+  }, [simRunning, simPeople]);
 
   useEffect(() => {
     if (isLoaded) {
       pushAcToUnity(acUnits, true);
       pushLightsToUnity(lightUnits, true);
-      pushSimulationToUnity(sensorData, true);
+      pushVentToUnity(ventOn, true);
+      pushSimulationToUnity(sensorData, simMinutes, true);
     }
   }, [isLoaded]);
 
@@ -181,17 +257,19 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
   }, [lightUnits, isLoaded]);
 
   useEffect(() => {
-    if (isLoaded) pushSimulationToUnity(sensorData, false);
-  }, [sensorData, isLoaded]);
+    if (isLoaded) pushSimulationToUnity(sensorData, simMinutes, false);
+  }, [sensorData, simMinutes, isLoaded]);
 
   // ==================== คำสั่งจำลองจำนวนคนในห้อง (POST /api/simulate + GET /api/sensors) ====================
-  async function handleRunSimulation(targetPeople, activeFlag = true) {
-    const safePeople = Math.max(0, Math.min(999, Number(targetPeople) || 0));
-    setSimPeople(safePeople);
-    setSimActive(activeFlag);
+  async function handleToggleSimulation() {
+    const nextRunning = !simRunning;
+    const safePeople = Math.max(0, Math.min(999, Number(simPeople) || 0));
 
-    // อัปเดตตัวเลขล่วงหน้าทันที (Optimistic Update) เพื่อให้ตอบสนองไว
-    const optimisticSensors = calculateFallbackSensors(safePeople);
+    setSimRunning(nextRunning);
+    setSimActive(nextRunning);
+    setSimPeople(safePeople);
+
+    const optimisticSensors = calculateFallbackSensors(safePeople, simMinutes);
     setSensorData(optimisticSensors);
 
     setSimBusy(true);
@@ -199,29 +277,94 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
       const res = await fetch('/api/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ people: safePeople }),
+        body: JSON.stringify({ people: safePeople, sim_running: nextRunning }),
       });
 
       if (res.ok) {
         const simResult = await res.json();
+        const src = simResult?.sensors || simResult?.data || simResult || {};
         const parsedFromSim = normalizeSensorPayload(simResult);
         if (parsedFromSim && !Number.isNaN(parsedFromSim.co2_ppm)) {
           setSensorData(parsedFromSim);
-        } else {
-          const refreshRes = await fetch('/api/sensors');
-          if (refreshRes.ok) {
-            const freshData = await refreshRes.json();
-            const parsedFresh = normalizeSensorPayload(freshData);
-            if (parsedFresh && !Number.isNaN(parsedFresh.co2_ppm)) {
-              setSensorData(parsedFresh);
-            }
-          }
+        }
+        if (src.control_source !== undefined) {
+          setControlSource(String(src.control_source || ''));
+        }
+        if (src.external_sync_status !== undefined) {
+          setExternalSyncStatus(String(src.external_sync_status || ''));
+        }
+        if (src.vent_on !== undefined) {
+          const ventBool = Boolean(src.vent_on);
+          setVentOn(ventBool);
+          pushVentToUnity(ventBool, false);
         }
       }
     } catch {
-      // ใช้ค่า optimisticSensors ต่อไปหาก Backend ยังไม่ได้สร้าง route /api/simulate
+      // ใช้ค่า optimisticSensors และตัวนับเวลาฝั่ง Frontend ต่อไปหากยังไม่ได้ต่อ Backend
     } finally {
       setSimBusy(false);
+    }
+  }
+
+  async function handleResetSimulation() {
+    setSimPeople(0);
+    setSimMinutes(0);
+    setSimRunning(false);
+    setSimActive(false);
+
+    const optimisticSensors = calculateFallbackSensors(0, 0);
+    setSensorData(optimisticSensors);
+
+    setSimBusy(true);
+    try {
+      const res = await fetch('/api/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ people: 0, sim_running: false, reset: true }),
+      });
+
+      if (res.ok) {
+        const simResult = await res.json();
+        const src = simResult?.sensors || simResult?.data || simResult || {};
+        const parsedFromSim = normalizeSensorPayload(simResult);
+        if (parsedFromSim && !Number.isNaN(parsedFromSim.co2_ppm)) {
+          setSensorData(parsedFromSim);
+        }
+        if (src.control_source !== undefined) {
+          setControlSource(String(src.control_source || ''));
+        }
+        if (src.external_sync_status !== undefined) {
+          setExternalSyncStatus(String(src.external_sync_status || ''));
+        }
+        if (src.vent_on !== undefined) {
+          const ventBool = Boolean(src.vent_on);
+          setVentOn(ventBool);
+          pushVentToUnity(ventBool, false);
+        }
+      }
+    } catch {
+      // ใช้ค่า reset ฝั่ง Frontend ต่อไปหากยังไม่ได้ต่อ Backend
+    } finally {
+      setSimBusy(false);
+    }
+  }
+
+  async function handleUpdateSimPeople(targetPeople) {
+    const safePeople = Math.max(0, Math.min(999, Number(targetPeople) || 0));
+    setSimPeople(safePeople);
+    if (!simRunning) return;
+
+    const optimisticSensors = calculateFallbackSensors(safePeople, simMinutes);
+    setSensorData(optimisticSensors);
+
+    try {
+      await fetch('/api/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ people: safePeople, sim_running: true }),
+      });
+    } catch {
+      // ignore transient network errors
     }
   }
 
@@ -339,9 +482,36 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
     }
   }
 
-  function toggleVentilation(next) {
-    setVentOn(next);
-    if (isLoaded) sendMessage('TC2_301_Room', 'SetVentilation', next ? 'on' : 'off');
+  // ==================== คำสั่งเปิด-ปิดพัดลมเติมอากาศ (Backend + Unity) ====================
+  async function toggleVentilation(next) {
+    const nextBool = Boolean(next);
+    setVentOn(nextBool);
+    pushVentToUnity(nextBool, true);
+
+    setVentBusy(true);
+    try {
+      const res = await fetch('/api/ventilation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_on: nextBool }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.vent_on !== undefined) {
+          const synced = Boolean(data.vent_on);
+          setVentOn(synced);
+          pushVentToUnity(synced, true);
+        } else if (data?.is_on !== undefined) {
+          const synced = Boolean(data.is_on);
+          setVentOn(synced);
+          pushVentToUnity(synced, true);
+        }
+      }
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setVentBusy(false);
+    }
   }
 
   function resetCamera() {
@@ -523,6 +693,7 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
               <input
                 type="checkbox"
                 checked={ventOn}
+                disabled={ventBusy}
                 onChange={(e) => toggleVentilation(e.target.checked)}
               />
               <span className="toggle-slider"></span>
@@ -544,6 +715,11 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
             <h3>🧪 Simulate จำลองคนในห้อง (Admin)</h3>
             <div className="control-grid">
               <div className="control-item simulate-box">
+                <div className="sim-clock-banner">
+                  <span>⏱ เวลาจำลอง:</span>
+                  <strong>{formatSimTime(simMinutes)}</strong>
+                </div>
+
                 <div className="simulate-header">
                   <span>👥 จำนวนคนในห้อง</span>
                   <input
@@ -554,7 +730,7 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
                     disabled={simBusy}
                     onChange={(e) => {
                       const val = Math.max(0, Math.min(999, Number(e.target.value) || 0));
-                      setSimPeople(val);
+                      handleUpdateSimPeople(val);
                     }}
                     className="simulate-number-input"
                   />
@@ -568,8 +744,7 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
                   disabled={simBusy}
                   onChange={(e) => {
                     const val = Number(e.target.value);
-                    setSimPeople(val);
-                    if (simActive) handleRunSimulation(val, true);
+                    handleUpdateSimPeople(val);
                   }}
                   className="simulate-slider"
                 />
@@ -577,20 +752,33 @@ export default function Dashboard({ currentUser, dbMode: initialDbMode, onLogout
                 <div className="simulate-actions">
                   <button
                     type="button"
-                    className={`sim-btn run ${simActive ? 'active' : ''}`}
+                    className={`sim-btn run ${simRunning || simActive ? 'active' : ''}`}
                     disabled={simBusy}
-                    onClick={() => handleRunSimulation(simPeople, true)}
+                    onClick={handleToggleSimulation}
                   >
-                    {simBusy ? 'กำลังส่ง...' : `▶ รันจำลอง (${simPeople} คน)`}
+                    {simBusy
+                      ? 'กำลังส่ง...'
+                      : simRunning
+                        ? '⏸ หยุดเวลา'
+                        : '▶ เริ่มรันเวลา (1 วิ = 1 นาที)'}
                   </button>
                   <button
                     type="button"
                     className="sim-btn reset"
                     disabled={simBusy}
-                    onClick={() => handleRunSimulation(0, false)}
+                    onClick={handleResetSimulation}
                   >
-                    ↺ รีเซ็ต (0)
+                    ↺ รีเซ็ต
                   </button>
+                </div>
+
+                <div className="sim-sync-badges">
+                  <span className="sim-sync-badge sync">
+                    {externalSyncStatus ? `🔗 ${externalSyncStatus}` : '🔗 รอซิงค์กับกลุ่ม 2'}
+                  </span>
+                  <span className="sim-sync-badge source">
+                    {controlSource ? `🤖 ${controlSource}` : '👤 ควบคุมจากหน้าเว็บ'}
+                  </span>
                 </div>
               </div>
             </div>
