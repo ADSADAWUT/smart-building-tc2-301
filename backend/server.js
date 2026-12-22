@@ -6,6 +6,7 @@ const express = require('express');
 const compression = require('compression');
 const cors = require('cors');
 const { Pool } = require('pg');
+const createSimulationRouter = require('./simulation');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -25,6 +26,7 @@ app.use(express.json());
 
 let pool = null;
 let dbMode = 'postgresql';
+let dbInitialized = false;
 
 // Fallback memory store (ใช้เฉพาะกรณีไม่ได้เปิด PostgreSQL)
 const memoryAdmins = [{ id: 1, pass: '1234' }];
@@ -75,6 +77,20 @@ async function initDatabase() {
         is_on BOOLEAN NOT NULL DEFAULT true,
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
+      CREATE TABLE IF NOT EXISTS room_sensors (
+        id INTEGER PRIMARY KEY,
+        room_code VARCHAR(50) NOT NULL DEFAULT 'TC2-301',
+        people_count INTEGER NOT NULL DEFAULT 0 CHECK (people_count >= 0 AND people_count <= 999),
+        temp_c NUMERIC(5,1) NOT NULL DEFAULT 24.5,
+        humidity_rh INTEGER NOT NULL DEFAULT 50,
+        co2_ppm INTEGER NOT NULL DEFAULT 420 CHECK (co2_ppm >= 0),
+        vent_on BOOLEAN NOT NULL DEFAULT false,
+        sim_running BOOLEAN NOT NULL DEFAULT false,
+        sim_minutes INTEGER NOT NULL DEFAULT 0,
+        control_source VARCHAR(30) NOT NULL DEFAULT 'manual',
+        external_sync_status TEXT NOT NULL DEFAULT 'idle',
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
     `);
 
     await candidatePool.query(`
@@ -93,17 +109,28 @@ async function initDatabase() {
         (5, 'หลอดไฟ โซน 5 (ช่วงหลัง)', true),
         (6, 'หลอดไฟ โซน 6 (ท้ายห้อง)', true)
       ON CONFLICT (id) DO NOTHING;
+
+      INSERT INTO room_sensors (
+        id, room_code, people_count, temp_c, humidity_rh, co2_ppm,
+        vent_on, sim_running, sim_minutes, control_source, external_sync_status
+      ) VALUES (
+        1, 'TC2-301', 0, 24.5, 50, 420,
+        false, false, 0, 'manual', 'idle'
+      )
+      ON CONFLICT (id) DO NOTHING;
     `);
 
     pool = candidatePool;
     dbMode = 'postgresql';
-    console.log('Connected to PostgreSQL database (ac_units & light_units ready).');
+    dbInitialized = true;
+    console.log('Connected to PostgreSQL database (ac_units, light_units & room_sensors ready).');
   } catch (err) {
     console.warn('PostgreSQL connection failed:', err.message);
     if (!USE_MEMORY_FALLBACK) {
       process.exit(1);
     }
     dbMode = 'memory';
+    dbInitialized = true;
     console.warn('Falling back to in-memory store.');
   }
 }
@@ -367,6 +394,24 @@ app.post('/api/lights/all', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// ==================== Room Simulation & External Sync API ====================
+
+app.use(
+  createSimulationRouter({
+    getPool: () => pool,
+    getDbMode: () => dbMode,
+    isReady: () => dbInitialized,
+    getMemoryAcUnits: () => memoryAcUnits,
+    setMemoryAcUnits: (next) => {
+      memoryAcUnits = next;
+    },
+    getMemoryLightUnits: () => memoryLightUnits,
+    setMemoryLightUnits: (next) => {
+      memoryLightUnits = next;
+    },
+  })
+);
 
 // ==================== Serve Static Web + Unity WebGL (All-in-One HTTP Server) ====================
 

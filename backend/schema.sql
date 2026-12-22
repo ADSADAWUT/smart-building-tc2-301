@@ -42,3 +42,28 @@ INSERT INTO light_units (id, name, is_on) VALUES
     (5, 'หลอดไฟ โซน 5 (ช่วงหลัง)', true),
     (6, 'หลอดไฟ โซน 6 (ท้ายห้อง)', true)
 ON CONFLICT (id) DO NOTHING;
+
+-- ตารางเก็บสถานะเซนเซอร์และการจำลองห้อง TC2-301 (1 วินาทีจริง = 1 นาทีจำลอง)
+CREATE TABLE IF NOT EXISTS room_sensors (
+    id INTEGER PRIMARY KEY,
+    room_code VARCHAR(50) NOT NULL DEFAULT 'TC2-301',
+    people_count INTEGER NOT NULL DEFAULT 0 CHECK (people_count >= 0 AND people_count <= 999),
+    temp_c NUMERIC(5,1) NOT NULL DEFAULT 24.5,
+    humidity_rh INTEGER NOT NULL DEFAULT 50,
+    co2_ppm INTEGER NOT NULL DEFAULT 420 CHECK (co2_ppm >= 0),
+    vent_on BOOLEAN NOT NULL DEFAULT false,
+    sim_running BOOLEAN NOT NULL DEFAULT false,
+    sim_minutes INTEGER NOT NULL DEFAULT 0,
+    control_source VARCHAR(30) NOT NULL DEFAULT 'manual',
+    external_sync_status TEXT NOT NULL DEFAULT 'idle',
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO room_sensors (
+    id, room_code, people_count, temp_c, humidity_rh, co2_ppm,
+    vent_on, sim_running, sim_minutes, control_source, external_sync_status
+) VALUES (
+    1, 'TC2-301', 0, 24.5, 50, 420,
+    false, false, 0, 'manual', 'idle'
+)
+ON CONFLICT (id) DO NOTHING;
