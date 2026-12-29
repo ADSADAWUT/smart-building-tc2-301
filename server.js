@@ -1,94 +1,336 @@
 require('dotenv').config();
 const express = require('express');
-const app = express();
 const cors = require('cors');
-
-// ติดป้ายประกาศ: อนุญาตให้ทุกโดเมนสามารถเข้ามาดึงข้อมูลได้!
-app.use(cors());
-
-// เปิดใช้งานการรับข้อมูลแบบ JSON
-app.use(express.json());
-const PORT = process.env.PORT || 3000;
-
-// 1. นำไฟล์ db.js มาเชื่อมต่อ Database
-require('./db');
-
-// 2. นำ Model Task มาใช้งาน
-const Task = require('./models/Task');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const User = require('./models/User');
+const rateLimit = require('express-rate-limit');
+const { Pool } = require('pg');
 
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+app.use(cors());
+app.use(express.json());
+
+const PORT = process.env.PORT || 3000;
 const SECRET_KEY = process.env.JWT_SECRET;
 
-// 4.2 เส้นทางสมัครสมาชิก (Register) เพื่อรับรหัสผ่านไปเข้ารหัสก่อนบันทึก
-// API สมัครสมาชิก (เข้ารหัสรหัสผ่าน)
-app.post('/register', async (req, res) => {
+// MongoDB (Auth, Users, AuditLog, Tasks)
+require('./db');
+const User = require('./models/User');
+const AuditLog = require('./models/AuditLog');
+const Task = require('./Task');
+const { verifyToken, requireAdmin } = require('./middleware/auth');
+
+// PostgreSQL (room_simulation, ac_units)
+const pgPool = new Pool({
+  connectionString: process.env.PG_DATABASE_URL || process.env.DATABASE_URL,
+});
+
+// ค่าคงที่ ASHRAE ห้อง TC2-301
+const ROOM_VOLUME_M3 = 784;
+const SENSIBLE_HEAT_PER_PERSON_W = 75;
+const LATENT_HEAT_PER_PERSON_W = 45;
+const AC_COOLING_CAPACITY_W = 9000;
+const CO2_GEN_M3_PER_HR_PER_PERSON = 0.0187;
+const OUTDOOR_CO2_PPM = 420;
+const VENT_OFF_Q_M3_PER_HR = 627;
+const VENT_ON_Q_M3_PER_HR = 3136;
+const CO2_VENT_THRESHOLD_PPM = 1000;
+
+function calculateSimulation({ peopleCount, activeAcCount, baseTempC = 25.0, baseHumidityRh = 55.0 }) {
+  let ventOn = false;
+  let co2Ppm = Math.round(
+    OUTDOOR_CO2_PPM + ((peopleCount * CO2_GEN_M3_PER_HR_PER_PERSON) / VENT_OFF_Q_M3_PER_HR) * 1000000
+  );
+
+  if (co2Ppm >= CO2_VENT_THRESHOLD_PPM) {
+    ventOn = true;
+    co2Ppm = Math.round(
+      OUTDOOR_CO2_PPM + ((peopleCount * CO2_GEN_M3_PER_HR_PER_PERSON) / VENT_ON_Q_M3_PER_HR) * 1000000
+    );
+  }
+
+  const totalSensibleW = peopleCount * SENSIBLE_HEAT_PER_PERSON_W;
+  const totalLatentW = peopleCount * LATENT_HEAT_PER_PERSON_W;
+  const totalAcCapacityW = Math.max(0, activeAcCount) * AC_COOLING_CAPACITY_W;
+
+  const effectiveCapacityW = totalAcCapacityW > 0 ? totalAcCapacityW : AC_COOLING_CAPACITY_W;
+  const noAcPenaltyC = activeAcCount === 0 && peopleCount > 0 ? 1.5 : 0;
+
+  const sensibleRatio = totalSensibleW / effectiveCapacityW;
+  const airChangeFactor = ventOn ? 0.85 : 1.0;
+  const rawTempC =
+    baseTempC +
+    (sensibleRatio * 4.0 * (784 / ROOM_VOLUME_M3)) * airChangeFactor +
+    noAcPenaltyC -
+    (activeAcCount > 0 && peopleCount === 0 ? 0.5 : 0);
+
+  const tempC = Number(Math.min(42, Math.max(16, rawTempC)).toFixed(2));
+
+  const latentRatio = totalLatentW / effectiveCapacityW;
+  const acDehumidifyFactor = activeAcCount > 0 ? Math.min(8, activeAcCount * 1.5) : -2;
+  const rawHumidityRh = baseHumidityRh + latentRatio * 12.0 - acDehumidifyFactor;
+  const humidityRh = Number(Math.min(95, Math.max(25, rawHumidityRh)).toFixed(2));
+
+  return {
+    people_count: peopleCount,
+    temp_c: tempC,
+    humidity_rh: humidityRh,
+    co2_ppm: co2Ppm,
+    vent_on: ventOn,
+  };
+}
+
+async function writeAuditLog({ req, user = null, action, status, meta = {} }) {
   try {
-    const { username, password } = req.body;
+    await AuditLog.create({
+      userId: user?.id || null,
+      username: user?.username || null,
+      role: user?.role || null,
+      action,
+      status,
+      ip: req.ip || req.socket?.remoteAddress || '',
+      meta,
+    });
+  } catch (err) {
+    console.error('AuditLog error:', err.message);
+  }
+}
 
-    // นำเอาพาสเวิร์ดไป (Hash) 10 รอบ
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'พยายามเข้าสู่ระบบบ่อยเกินไป กรุณารอ 15 นาที' },
+});
+
+// Auth
+app.post('/register', authLimiter, async (req, res) => {
+  try {
+    const username =
+      typeof req.body.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+
+    if (username.length < 3 || password.length < 6) {
+      return res.status(400).json({
+        message: 'username อย่างน้อย 3 ตัวอักษร และ password อย่างน้อย 6 ตัวอักษร',
+      });
+    }
+
+    const existing = await User.findOne({ username }).lean();
+    if (existing) {
+      await writeAuditLog({
+        req,
+        user: { username, role: 'user' },
+        action: 'REGISTER',
+        status: 'DENIED',
+        meta: { reason: 'duplicate_username' },
+      });
+      return res.status(409).json({ message: 'Username นี้ถูกใช้งานแล้ว' });
+    }
+
     const hashedPassword = await bcrypt.hash(password, 10);
+    const newUser = await User.create({ username, password: hashedPassword, role: 'user' });
 
-    // สร้าง User ใหม่ โดยใช้รหัสที่มีการเข้ารหัสแล้ว
-    const newUser = new User({
-      username: username,
-      password: hashedPassword
+    await writeAuditLog({
+      req,
+      user: { id: newUser._id, username: newUser.username, role: newUser.role },
+      action: 'REGISTER',
+      status: 'SUCCESS',
     });
 
-    await newUser.save();
-    res.status(201).json({ message: "สมัครสมาชิกสำเร็จ!" });
+    return res.status(201).json({
+      message: 'สมัครสมาชิกสำเร็จ',
+      user: { id: newUser._id, username: newUser.username, role: newUser.role },
+    });
   } catch (err) {
-    res.status(400).json({ message: "สมัครไม่สำเร็จ (Username อาจจะซ้ำ)", error: err.message });
+    if (err.code === 11000) {
+      return res.status(409).json({ message: 'Username นี้ถูกใช้งานแล้ว' });
+    }
+    return res.status(500).json({ message: 'ระบบขัดข้อง' });
   }
 });
 
-// 4.3 เส้นทางล็อกอิน (Login) เพื่อตรวจสอบรหัส และ Token (JWT)
-// API ล็อกอิน แจก Token
-app.post('/login', async (req, res) => {
+app.post('/login', authLimiter, async (req, res) => {
   try {
-    const { username, password } = req.body;
+    const username =
+      typeof req.body.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
 
-    // 1. ค้นหาว่ามี Username นี้ในระบบไหม
-    const user = await User.findOne({ username: username });
-    if (!user) return res.status(404).json({ message: "ไม่พบชื่อผู้ใช้นี้" });
+    if (!username || !password) {
+      return res.status(400).json({ message: 'กรุณากรอก username และ password' });
+    }
 
-    // 2. เอารหัสผ่านที่พิมพ์มาไปเปรียบเทียบกับรหัสที่เข้ารหัสแล้วในฐานข้อมูล
+    if (!SECRET_KEY) {
+      return res.status(500).json({ message: 'ยังไม่ได้ตั้งค่า JWT_SECRET' });
+    }
+
+    const user = await User.findOne({ username });
+    if (!user) {
+      await writeAuditLog({
+        req,
+        user: { username },
+        action: 'LOGIN',
+        status: 'DENIED',
+        meta: { reason: 'user_not_found' },
+      });
+      return res.status(401).json({ message: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' });
+    }
+
     const isPasswordValid = await bcrypt.compare(password, user.password);
-    if (!isPasswordValid) return res.status(401).json({ message: "รหัสผ่านไม่ถูกต้อง!" });
+    if (!isPasswordValid) {
+      await writeAuditLog({
+        req,
+        user: { id: user._id, username: user.username, role: user.role },
+        action: 'LOGIN',
+        status: 'DENIED',
+        meta: { reason: 'invalid_password' },
+      });
+      return res.status(401).json({ message: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' });
+    }
 
-    // 3. หากรหัสถูกต้อง ให้ JWT ที่มีอายุ 1 ชั่วโมง
-    const token = jwt.sign({ id: user._id }, SECRET_KEY, { expiresIn: '1h' });
+    const token = jwt.sign(
+      { id: user._id.toString(), username: user.username, role: user.role },
+      SECRET_KEY,
+      { expiresIn: '1h' }
+    );
 
-    res.json({ message: "ล็อกอินสำเร็จ!", token: token });
+    await writeAuditLog({
+      req,
+      user: { id: user._id, username: user.username, role: user.role },
+      action: 'LOGIN',
+      status: 'SUCCESS',
+    });
+
+    return res.json({
+      message: 'ล็อกอินสำเร็จ',
+      token,
+      user: { id: user._id, username: user.username, role: user.role },
+    });
   } catch (err) {
-    res.status(500).json({ message: "ระบบขัดข้อง" });
+    await writeAuditLog({ req, action: 'LOGIN', status: 'ERROR', meta: { error: err.message } });
+    return res.status(500).json({ message: 'ระบบขัดข้อง' });
   }
 });
 
-// 5. Middleware ฟังก์ชันสำหรับตรวจ Token (วางไว้เหนือก่อนถึงเส้นทาง CRUD ของ Task)
-const verifyToken = (req, res, next) => {
-  // 1. ขอดู Token จาก Headers ที่ผู้ใช้ส่งมา
-  const authHeader = req.headers['authorization'];
+app.get('/me', verifyToken, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('_id username role').lean();
+    if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้' });
+    return res.json({ user });
+  } catch (err) {
+    return res.status(500).json({ message: 'ระบบขัดข้อง' });
+  }
+});
 
-  // รูปแบบที่ส่งมาจะเป็น "Bearer <token>" เราต้องตัดคำว่า Bearer ออกเอาแค่ตัว Token
-  const token = authHeader && authHeader.split(' ')[1];
+app.get('/admin/audit-logs', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const logs = await AuditLog.find().sort({ createdAt: -1 }).limit(100).lean();
+    return res.json({ logs });
+  } catch (err) {
+    return res.status(500).json({ message: 'ดึง Audit Log ไม่สำเร็จ' });
+  }
+});
 
-  // 2. ถ้าไม่มี Token ส่ง Status 401 กลับไป
-  if (!token) return res.status(401).json({ message: "คุณไม่มีสิทธิ์เข้าถึง! (กรุณาล็อกอิน)" });
+// Sensors & Simulation (PostgreSQL)
+app.get('/api/sensors', async (req, res) => {
+  try {
+    const result = await pgPool.query(
+      `SELECT people_count, temp_c, humidity_rh, co2_ppm, vent_on
+       FROM room_simulation
+       ORDER BY id DESC
+       LIMIT 1`
+    );
 
-  // 3. อ่าน Token ว่าถูกต้องหรือหมดอายุไหม
-  jwt.verify(token, SECRET_KEY, (err, decoded) => {
-    // หาก Token ไม่ถูกต้อง
-    if (err) return res.status(403).json({ message: "Token ไม่ถูกต้อง หรือหมดอายุ!" });
+    if (result.rows.length === 0) {
+      return res.json({
+        people_count: 0,
+        temp_c: 25.0,
+        humidity_rh: 55.0,
+        co2_ppm: OUTDOOR_CO2_PPM,
+        vent_on: false,
+      });
+    }
 
-    // หากถูกต้อง อนุญาตให้ทำคำสั่งถัดไปได้
-    req.user = decoded; // จัดเก็บรหัส User ไว้เผื่อใช้
-    next();
-  });
-};
+    const row = result.rows[0];
+    return res.json({
+      people_count: Number(row.people_count),
+      temp_c: Number(row.temp_c),
+      humidity_rh: Number(row.humidity_rh),
+      co2_ppm: Number(row.co2_ppm),
+      vent_on: Boolean(row.vent_on),
+    });
+  } catch (err) {
+    console.error('GET /api/sensors error:', err);
+    return res.status(500).json({ message: 'ดึงข้อมูลเซ็นเซอร์ไม่สำเร็จ' });
+  }
+});
 
-// 3. READ (GET): ดูข้อมูลงานทั้งหมด
+app.post('/api/simulate', verifyToken, requireAdmin, async (req, res) => {
+  const { people_count } = req.body || {};
+
+  if (
+    typeof people_count !== 'number' ||
+    !Number.isInteger(people_count) ||
+    people_count < 0 ||
+    people_count > 999
+  ) {
+    await writeAuditLog({
+      req,
+      user: req.user,
+      action: 'SIMULATE_ROOM',
+      status: 'DENIED',
+      meta: { reason: 'invalid_people_count', people_count },
+    });
+    return res.status(400).json({ message: 'จำนวนคนต้องเป็นจำนวนเต็มระหว่าง 0 ถึง 999' });
+  }
+
+  try {
+    const acResult = await pgPool.query(
+      `SELECT COUNT(*)::int AS active_count FROM ac_units WHERE is_on = TRUE`
+    );
+    const activeAcCount = acResult.rows[0]?.active_count ?? 0;
+
+    const simulated = calculateSimulation({ peopleCount: people_count, activeAcCount });
+
+    await pgPool.query(
+      `INSERT INTO room_simulation (room_code, people_count, temp_c, humidity_rh, co2_ppm, vent_on, updated_at)
+       VALUES ('TC2-301', $1, $2, $3, $4, $5, NOW())`,
+      [
+        simulated.people_count,
+        simulated.temp_c,
+        simulated.humidity_rh,
+        simulated.co2_ppm,
+        simulated.vent_on,
+      ]
+    );
+
+    await writeAuditLog({
+      req,
+      user: req.user,
+      action: 'SIMULATE_ROOM',
+      status: 'SUCCESS',
+      meta: { room_code: 'TC2-301', activeAcCount, ...simulated },
+    });
+
+    return res.json(simulated);
+  } catch (err) {
+    console.error('POST /api/simulate error:', err);
+    await writeAuditLog({
+      req,
+      user: req.user,
+      action: 'SIMULATE_ROOM',
+      status: 'ERROR',
+      meta: { error: err.message },
+    });
+    return res.status(500).json({ message: 'จำลองค่าไม่สำเร็จ' });
+  }
+});
+
+// Tasks (MongoDB)
 app.get('/tasks', async (req, res) => {
   try {
     const tasks = await Task.find();
@@ -98,66 +340,45 @@ app.get('/tasks', async (req, res) => {
   }
 });
 
-// 4. CREATE (POST): สร้างงานใหม่
 app.post('/tasks', async (req, res) => {
   try {
-    // นำข้อมูลที่ส่งมา (req.body) ไปใส่ในฟอร์มเพื่อสร้าง Task
-    const newTask = new Task({
-      title: req.body.title,
-      priority: req.body.priority
-    });
-
-    // บันทึกลง Database
+    const newTask = new Task({ title: req.body.title, priority: req.body.priority });
     await newTask.save();
-
-    // ตอบกลับไปว่าสำเร็จ
     res.status(201).json({ message: 'บันทึกสำเร็จ!', task: newTask });
   } catch (err) {
-    // ถ้าข้อมูลไม่ถูกต้อง เช่น ลืมส่ง title มา (ผิดกฎ Schema Mongoose) จะส่ง error กลับไป
     res.status(400).json({ message: 'ข้อมูลไม่ถูกต้อง', error: err.message });
   }
 });
 
-// UPDATE (PUT): แก้ไขสถานะงาน (เสร็จ/ไม่เสร็จ)
 app.put('/tasks/:id', async (req, res) => {
   try {
-    // ค้นหางานด้วย _id
     const task = await Task.findById(req.params.id);
-
-    // หากหา _id ไม่เจอ ให้ตอบกลับว่าไม่พบข้อมูล
-    if (!task) {
-      return res.status(404).json({ message: "ไม่พบงานหมายเลขนี้" });
-    }
-
-    // สลับค่า Boolean (ถ้า true ให้เป็น false / ถ้า false ให้เป็น true)
+    if (!task) return res.status(404).json({ message: 'ไม่พบงานหมายเลขนี้' });
     task.completed = !task.completed;
-
-    // บันทึกลง Database
     await task.save();
-
-    res.json({ message: "อัปเดตสถานะสำเร็จ", task: task });
+    res.json({ message: 'อัปเดตสถานะสำเร็จ', task });
   } catch (err) {
-    res.status(500).json({ message: "ID ผิดรูปแบบ หรือระบบขัดข้อง" });
+    res.status(500).json({ message: 'ID ผิดรูปแบบ หรือระบบขัดข้อง' });
   }
 });
 
-// 6. DELETE (ลบงาน) - แทรก verifyToken ตรงกลาง
 app.delete('/tasks/:id', verifyToken, async (req, res) => {
   try {
-    // คำสั่งเดียวจบ: ค้นหาด้วย _id แล้วลบทิ้งทันที
     const deletedTask = await Task.findByIdAndDelete(req.params.id);
-
-    if (!deletedTask) {
-      return res.status(404).json({ message: "ไม่พบงานหมายเลขนี้" });
-    }
-
-    res.json({ message: "ลบงานออกจากระบบเรียบร้อยแล้ว" });
+    if (!deletedTask) return res.status(404).json({ message: 'ไม่พบงานหมายเลขนี้' });
+    await writeAuditLog({
+      req,
+      user: req.user,
+      action: 'DELETE_TASK',
+      status: 'SUCCESS',
+      meta: { taskId: req.params.id },
+    });
+    res.json({ message: 'ลบงานออกจากระบบเรียบร้อยแล้ว' });
   } catch (err) {
-    res.status(500).json({ message: "ID ผิดรูปแบบ หรือระบบขัดข้อง" });
+    res.status(500).json({ message: 'ID ผิดรูปแบบ หรือระบบขัดข้อง' });
   }
 });
 
-// 5. เปิด Server
 app.listen(PORT, () => {
   console.log(`Server กำลังรันอยู่ที่พอร์ต ${PORT}`);
 });
