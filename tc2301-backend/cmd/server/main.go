@@ -46,6 +46,8 @@ r.POST("/api/auth/register", h.Register)
 r.POST("/api/auth/login", loginLimiter.Middleware(), h.Login)
 
 r.POST("/api/simulate", security.RequireJWT(cfg.JWTSecret, cfg.SimAuthModeOn, "user", "admin"), h.Simulate)
+r.GET("/api/sensors", security.RequireJWT(cfg.JWTSecret, cfg.SimAuthModeOn, "user", "admin"), h.GetSensors)
+r.POST("/api/ventilation", security.RequireJWT(cfg.JWTSecret, cfg.SimAuthModeOn, "admin"), h.Ventilation)
 r.POST("/api/device-control", security.RequireJWT(cfg.JWTSecret, cfg.SimAuthModeOn, "admin"), h.DeviceControl)
 r.GET("/api/audit-logs", security.RequireJWT(cfg.JWTSecret, cfg.SimAuthModeOn, "admin"), h.AuditLogs)
 r.GET("/ws/sync", security.RequireJWT(cfg.JWTSecret, cfg.SimAuthModeOn, "user", "admin"), h.WSSync)
@@ -57,3 +59,5 @@ ext.POST("/device-control", h.ExternalSync("external_device_control"))
 log.Printf("Server running on port %s (AuthEnforced=%v)", cfg.Port, cfg.SimAuthModeOn)
 log.Fatal(r.Run(":" + cfg.Port))
 }
+
+

@@ -243,3 +243,16 @@ break
 }
 }
 }
+
+
+func (h *Handler) GetSensors(c *gin.Context) {
+c.JSON(http.StatusOK, gin.H{"sensors": []any{}})
+}
+
+func (h *Handler) Ventilation(c *gin.Context) {
+var payload map[string]any
+_ = c.ShouldBindJSON(&payload)
+h.audit(c, http.StatusOK, "device", "ventilation", payload)
+c.JSON(http.StatusOK, gin.H{"ok": true, "ventilation": payload})
+}
+
